@@ -1,3 +1,8 @@
+import io
+import os
+import urllib.request
+import zipfile
+
 import pandas as pd
 import streamlit as st
 
@@ -5,11 +10,51 @@ st.set_page_config(page_title="Zippto Night Owl", layout="wide")
 
 BANDS = ["00-03 (Night)", "04-07", "08-11", "12-15", "16-19", "20-23"]
 
-@st.cache_data
+URL = "https://d2ufls9ug2ki79.cloudfront.net/uploaded/1797833337810-zippto_night_owl_v1.1.zip"
+
+@st.cache_data(show_spinner="Loading and cleaning the official dataset...")
 def load():
-    df = pd.read_csv("orders_dashboard.csv.gz")
+    raw = os.environ.get("ZIPPTO_ZIP") or io.BytesIO(urllib.request.urlopen(URL, timeout=120).read())
+    with zipfile.ZipFile(raw) as z:
+        def read(name):
+            member = next(m for m in z.namelist() if m.split("/")[-1] == name and "__MACOSX" not in m)
+            return pd.read_csv(z.open(member))
+        o, stores = read("orders.csv"), read("stores.csv")
+        rider, assign = read("cost_rider_by_hour.csv"), read("experiment_assignment.csv")
+
+    # 1. timestamps: rows ending in Z are UTC, convert to IST
+    utc = o.created_at.str.endswith("Z")
+    ist = pd.to_datetime(o.created_at.str.rstrip("Z").str.replace("T", " "))
+    ist[utc] += pd.Timedelta("5h30m")
+    o["ist"] = ist
+    # 2. one spelling per city
+    o["city"] = o.city.str.strip().str.lower().map({
+        "bengaluru": "Bengaluru", "bangalore": "Bengaluru", "blr": "Bengaluru",
+        "mumbai": "Mumbai", "bombay": "Mumbai", "gurugram": "Gurugram", "gurgaon": "Gurugram",
+        "hyderabad": "Hyderabad", "hyd": "Hyderabad"})
+    # 3. duplicates, 4. test orders, keep delivered
+    o = o.drop_duplicates("order_id")
+    df = o[~o.is_test & (o.status == "DELIVERED")].copy()
+
+    launch = pd.Timestamp("2026-09-28")
+    df["week"] = (df.ist.dt.normalize() - pd.Timestamp("2026-08-03")).dt.days // 7 + 1
+    df["hour"] = df.ist.dt.hour
+    cost = rider.set_index("hour").rider_cost_per_order
+    df["margin"] = 0.22 * (df.gmv - df.discount) + df.delivery_fee - df.hour.map(cost) - 7
+    # night store cost, shared over that city-week's night orders
+    since = df.ist >= launch
+    night = since & (df.hour < 4)
+    days = df[since].groupby("week").ist.apply(lambda t: t.dt.date.nunique())
+    open_stores = stores[stores.night_enabled].city.value_counts()
+    orders = df[night].groupby(["city", "week"]).size()
+    share = {(c, w): open_stores[c] * days[w] * 2300 / n for (c, w), n in orders.items()}
+    df.loc[night, "margin"] -= [share[k] for k in zip(df[night].city, df[night].week)]
+
+    df["on_time"] = (df.delivered_minutes <= df.promised_minutes).astype(float).where(df.delivered_minutes.notna())
+    df["group"] = df.customer_id.map(assign.set_index("customer_id").experiment_group)
+    df["cust"] = df.customer_id
     df["band"] = (df.hour // 4).map(dict(enumerate(BANDS)))
-    return df
+    return df[["cust", "city", "store_id", "week", "band", "group", "gmv", "margin", "on_time"]]
 
 def metrics(g):
     per_customer = g.cust.value_counts()
